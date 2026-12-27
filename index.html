@@ -103,6 +103,7 @@
           <h2 id="results-heading">Results</h2>
           <label class="select-all-control"><input type="checkbox" data-select-all="results" aria-label="Select all results"><span>Select all</span></label>
         </div>
+        <p class="section-description">Values and reference intervals are shown as returned by the source. They are informational and may vary by laboratory and patient context.</p>
         <ul id="results"></ul>
       </section>
       <p id="record-notice" class="muted" hidden></p>
@@ -395,7 +396,9 @@
           matches.forEach(function (item) {
             var li = document.createElement("li");
             if (definition.selectable) {
-              li.className = "selectable-item";
+              li.className = definition.key === "results"
+                ? "selectable-item result-item"
+                : "selectable-item";
               var control = document.createElement("label");
               control.className = "selection-control";
               var checkbox = document.createElement("input");
@@ -410,10 +413,15 @@
                 updateSelectionControls();
               });
               var text = document.createElement("span");
-              text.textContent = item.label;
+              text.textContent = definition.key === "results"
+                ? (codeText(item.resource.code) || "Result")
+                : item.label;
               control.appendChild(checkbox);
               control.appendChild(text);
               li.appendChild(control);
+              if (definition.key === "results") {
+                li.appendChild(renderObservationDetails(item.resource));
+              }
             } else {
               li.textContent = item.label;
             }
@@ -961,15 +969,240 @@
         (resource.medicationReference && resource.medicationReference.display) || "Medication";
     }
 
-    // This formats a result label and quantity when the sandbox supplied those fields.
+    // This formats the test name and available value for result search and sorting.
     function resultLine(resource) {
       var name = codeText(resource.code) || "Result";
+      var value = observationValueText(resource);
+      return value ? name + ": " + value : name;
+    }
+
+    // This renders an observation's value, date, and any source-provided reference interval.
+    function renderObservationDetails(resource) {
+      var details = document.createElement("div");
+      details.className = "result-details";
+
+      var valueRow = document.createElement("p");
+      valueRow.className = "result-measurement";
+      var valueLabel = document.createElement("span");
+      valueLabel.className = "result-measurement-label";
+      valueLabel.textContent = "Result";
+      var value = document.createElement("strong");
+      value.textContent = observationValueText(resource) || "Not recorded";
+      valueRow.appendChild(valueLabel);
+      valueRow.appendChild(value);
+      details.appendChild(valueRow);
+
+      var dateText = observationDateText(resource);
+      if (dateText) {
+        var date = document.createElement("p");
+        date.className = "result-date";
+        date.textContent = "Result date: " + dateText;
+        details.appendChild(date);
+      }
+
+      details.appendChild(renderReferenceRange(resource));
+      return details;
+    }
+
+    // This returns a readable value without rounding or inventing a unit.
+    function observationValueText(resource) {
       var quantity = resource.valueQuantity;
       if (quantity && quantity.value != null) {
-        return name + ": " + quantity.value + (quantity.unit ? " " + quantity.unit : "");
+        return (quantity.comparator || "") + String(quantity.value) +
+          (quantity.unit || quantity.code ? " " + (quantity.unit || quantity.code) : "");
       }
-      if (resource.valueString) return name + ": " + resource.valueString;
-      return name;
+      if (resource.valueString) return resource.valueString;
+      if (resource.valueCodeableConcept) return codeText(resource.valueCodeableConcept);
+      if (resource.valueBoolean != null) return resource.valueBoolean ? "True" : "False";
+      if (resource.valueInteger != null) return String(resource.valueInteger);
+      if (resource.valueDateTime) return resource.valueDateTime;
+      if (resource.valueTime) return resource.valueTime;
+      return "";
+    }
+
+    // This displays a numeric range bar only when the result and both bounds can be compared safely.
+    function renderReferenceRange(resource) {
+      var wrapper = document.createElement("div");
+      wrapper.className = "reference-range";
+      var ranges = Array.isArray(resource.referenceRange) ? resource.referenceRange : [];
+      if (!ranges.length) {
+        appendRangeNote(wrapper, "No reference range provided by the source.");
+        return wrapper;
+      }
+
+      if (ranges.length > 1) {
+        appendRangeNote(wrapper, "Multiple reference ranges were provided; no single range is selected for comparison.");
+        ranges.forEach(function (range, index) {
+          var description = referenceRangeText(range);
+          if (description) {
+            var item = document.createElement("p");
+            item.className = "reference-range-label";
+            item.textContent = "Range " + (index + 1) + ": " + description;
+            wrapper.appendChild(item);
+          }
+        });
+        return wrapper;
+      }
+
+      var range = ranges[0];
+      var low = range && range.low;
+      var high = range && range.high;
+      var description = referenceRangeText(range);
+      if (description) {
+        var label = document.createElement("p");
+        label.className = "reference-range-label";
+        label.textContent = "Reference range: " + description;
+        wrapper.appendChild(label);
+      } else {
+        appendRangeNote(wrapper, "Reference range details are unavailable.");
+        return wrapper;
+      }
+
+      if (!isNumericQuantity(low) || !isNumericQuantity(high) || high.value <= low.value) {
+        appendRangeNote(wrapper, "A visual comparison is unavailable because numeric lower and upper bounds were not supplied.");
+        return wrapper;
+      }
+
+      var result = resource.valueQuantity;
+      if (!isNumericQuantity(result) || result.comparator) {
+        appendRangeNote(wrapper, "A visual position is unavailable because this result is not a single numeric value.");
+        return wrapper;
+      }
+      if (range.age || (Array.isArray(range.appliesTo) && range.appliesTo.length)) {
+        appendRangeNote(wrapper, "This source range includes patient-specific context; an automatic comparison is not shown.");
+        return wrapper;
+      }
+      if (!quantitiesUseSameUnits([result, low, high])) {
+        appendRangeNote(wrapper, "A visual comparison is unavailable because the result and range units do not match or are unspecified.");
+        return wrapper;
+      }
+
+      var interval = high.value - low.value;
+      if (!Number.isFinite(interval) || interval <= 0) {
+        appendRangeNote(wrapper, "A visual comparison is unavailable because the numeric bounds cannot form a safe scale.");
+        return wrapper;
+      }
+      var scaleMin = low.value - interval * 0.2;
+      var scaleMax = high.value + interval * 0.2;
+      if (!Number.isFinite(scaleMin) || !Number.isFinite(scaleMax) || scaleMax <= scaleMin) {
+        appendRangeNote(wrapper, "A visual comparison is unavailable because the numeric range cannot be displayed safely.");
+        return wrapper;
+      }
+      var rangeStart = ((low.value - scaleMin) / (scaleMax - scaleMin)) * 100;
+      var rangeWidth = ((high.value - low.value) / (scaleMax - scaleMin)) * 100;
+      var markerPosition = Math.max(0, Math.min(100,
+        ((result.value - scaleMin) / (scaleMax - scaleMin)) * 100));
+      var status = result.value < low.value
+        ? "Below the provided reference range"
+        : result.value > high.value
+          ? "Above the provided reference range"
+          : "Within the provided reference range";
+      var track = document.createElement("div");
+      track.className = "range-track";
+      track.setAttribute("aria-hidden", "true");
+      var reference = document.createElement("span");
+      reference.className = "range-reference";
+      reference.style.left = rangeStart + "%";
+      reference.style.width = rangeWidth + "%";
+      var marker = document.createElement("span");
+      marker.className = "range-marker";
+      marker.style.left = markerPosition + "%";
+      track.appendChild(reference);
+      track.appendChild(marker);
+      wrapper.appendChild(track);
+
+      var bounds = document.createElement("div");
+      bounds.className = "range-bounds";
+      var lowLabel = document.createElement("span");
+      lowLabel.textContent = "Low";
+      lowLabel.style.left = rangeStart + "%";
+      var highLabel = document.createElement("span");
+      highLabel.textContent = "High";
+      highLabel.style.left = (rangeStart + rangeWidth) + "%";
+      bounds.appendChild(lowLabel);
+      bounds.appendChild(highLabel);
+      wrapper.appendChild(bounds);
+
+      var statusText = document.createElement("p");
+      statusText.className = "range-status";
+      statusText.textContent = status;
+      wrapper.appendChild(statusText);
+      return wrapper;
+    }
+
+    // This builds a source-based range label, including text-only and one-sided ranges.
+    function referenceRangeText(range) {
+      if (!range) return "";
+      var bounds = "";
+      var hasLow = range.low && range.low.value != null;
+      var hasHigh = range.high && range.high.value != null;
+      if (hasLow && hasHigh) {
+        bounds = quantityText(range.low) + " to " + quantityText(range.high);
+      } else if (hasLow) {
+        bounds = "at least " + quantityText(range.low);
+      } else if (hasHigh) {
+        bounds = "at most " + quantityText(range.high);
+      }
+      if (range.text && bounds) return range.text + " (" + bounds + ")";
+      return range.text || bounds;
+    }
+
+    // This formats a FHIR quantity without changing its reported numeric precision.
+    function quantityText(quantity) {
+      if (!quantity || quantity.value == null) return "";
+      return (quantity.comparator || "") + String(quantity.value) +
+        (quantity.unit || quantity.code ? " " + (quantity.unit || quantity.code) : "");
+    }
+
+    // This verifies compatible unit metadata before placing a result on a numeric scale.
+    function quantitiesUseSameUnits(quantities) {
+      var hasCode = quantities.some(function (quantity) { return Boolean(quantity.code); });
+      if (hasCode) {
+        var code = quantities[0].code;
+        var system = quantities[0].system;
+        return Boolean(code) && quantities.every(function (quantity) {
+          return quantity.code === code && quantity.system === system;
+        });
+      }
+
+      var hasUnit = quantities.some(function (quantity) { return Boolean(quantity.unit); });
+      if (hasUnit) {
+        var unit = quantities[0].unit;
+        return Boolean(unit) && quantities.every(function (quantity) {
+          return quantity.unit === unit;
+        });
+      }
+      return true;
+    }
+
+    // This accepts only finite numeric values for positioning on a reference-range bar.
+    function isNumericQuantity(quantity) {
+      return Boolean(quantity && typeof quantity.value === "number" && Number.isFinite(quantity.value));
+    }
+
+    // This uses the observation's clinical date fields, not its unrelated server-update timestamp.
+    function observationDateText(resource) {
+      var effective = resource.effectivePeriod && resource.effectivePeriod.start;
+      var dateValue = resource.effectiveDateTime || resource.effectiveDate ||
+        effective || resource.issued;
+      if (typeof dateValue !== "string" || !dateValue) return "";
+      var dateOnly = dateValue.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      var date = dateOnly
+        ? new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]))
+        : new Date(dateValue);
+      if (isNaN(date.getTime())) return dateValue;
+      return date.toLocaleDateString(undefined, {
+        year: "numeric",
+        month: "short",
+        day: "numeric"
+      });
+    }
+
+    function appendRangeNote(container, message) {
+      var note = document.createElement("p");
+      note.className = "range-note";
+      note.textContent = message;
+      container.appendChild(note);
     }
 
     // This selects a preferred patient name and handles absent FHIR name components.
